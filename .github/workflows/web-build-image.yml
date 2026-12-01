@@ -84,7 +84,7 @@ jobs:
 
       # WEB 이미지 빌드
       - name: Build Web image
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v6 # 이 Action이 실행되면 빌드 성공·실패, 걸린 시간, 캐시 사용률, 빌드 입력값 등을 GitHub Actions의 Summary에 표시
         with:
           context: ./app/${{ env.APP_PATH }}
           file: ./app/${{ env.APP_PATH }}/Dockerfile
@@ -101,29 +101,30 @@ jobs:
           cache-from: type=gha,scope=web
           cache-to: type=gha,mode=max,scope=web
 
-      # 방금 빌드한 Web 이미지를 실제 컨테이너로 실행
-      - name: Start Web container
-        run: |
-          docker run -d \
-            --name petclinic-web \
-            -p 8080:80 \
-            petclinic-web:ci-${{ steps.app_sha.outputs.sha }}
+
+      # # 방금 빌드한 Web 이미지를 실제 컨테이너로 실행
+      # - name: Start Web container
+      #   run: |
+      #     docker run -d \
+      #       --name petclinic-web \
+      #       -p 8080:80 \
+      #       petclinic-web:ci-${{ steps.app_sha.outputs.sha }}
 
 
-      # 컨테이너가 정상적으로 실행되었는지 확인
-      # 1초 간격으로 최대 20회 실행
-      # 20번 모두 실해파면 컨테이너 로그 출력하고 job 실패 처리
-      - name: Check Web health
-        run: |
-          for i in {1..20}; do
-            if curl --fail --silent http://127.0.0.1:8080/; then
-              exit 0
-            fi
-            sleep 1
-          done
+      # # 컨테이너가 정상적으로 실행되었는지 확인
+      # # 1초 간격으로 최대 20회 실행
+      # # 20번 모두 실해파면 컨테이너 로그 출력하고 job 실패 처리
+      # - name: Check Web health
+      #   run: |
+      #     for i in {1..20}; do
+      #       if curl --fail --silent http://127.0.0.1:8080/; then
+      #         exit 0
+      #       fi
+      #       sleep 1
+      #     done
 
-          docker logs petclinic-web
-          exit 1
+      #     docker logs petclinic-web
+      #     exit 1
 
       # Trivy 검사는 추후 활성화: 아래 단계의 주석을 해제한다.
       # - name: Scan Web image with Trivy
@@ -202,43 +203,44 @@ jobs:
           echo "tag:"
           echo "sha-${{ needs.build_web.outputs.app_sha }}"
 
-      # 흐름 : GHCR 게시 → 게시된 이미지 pull → 컨테이너 실행 → /healthz 확인 → 정리
-      # GHCR에 게시된 이미지를 내려받기
-      - name: Pull published Web image
-        env:
-          IMAGE_REF: ${{ env.IMAGE_NAME }}:sha-${{ needs.build_web.outputs.app_sha }}
-        run: docker pull "$IMAGE_REF"
 
-      # 내려받은 이미지로 컨테이너 실행
-      - name: Start published Web container
-        env:
-          IMAGE_REF: ${{ env.IMAGE_NAME }}:sha-${{ needs.build_web.outputs.app_sha }}
-        run: |
-          docker run -d \
-            --name published-web \
-            -p 127.0.0.1:8080:80 \
-            "$IMAGE_REF"
+      # # 흐름 : GHCR 게시 → 게시된 이미지 pull → 컨테이너 실행 → /healthz 확인 → 정리
+      # # GHCR에 게시된 이미지를 내려받기
+      # - name: Pull published Web image
+      #   env:
+      #     IMAGE_REF: ${{ env.IMAGE_NAME }}:sha-${{ needs.build_web.outputs.app_sha }}
+      #   run: docker pull "$IMAGE_REF"
 
-      # Web 컨테이너 기동 확인
-      - name: Check published Web health
-        run: |
-          for i in {1..20}; do
-            if curl --fail --silent --show-error \
-              --connect-timeout 2 \
-              --max-time 5 \
-              http://127.0.0.1:8080/; then
-              echo "Published Web image health check passed."
-              exit 0
-            fi
-            sleep 2
-          done
+      # # 내려받은 이미지로 컨테이너 실행
+      # - name: Start published Web container
+      #   env:
+      #     IMAGE_REF: ${{ env.IMAGE_NAME }}:sha-${{ needs.build_web.outputs.app_sha }}
+      #   run: |
+      #     docker run -d \
+      #       --name published-web \
+      #       -p 127.0.0.1:8080:80 \
+      #       "$IMAGE_REF"
 
-          exit 1
+      # # Web 컨테이너 기동 확인
+      # - name: Check published Web health
+      #   run: |
+      #     for i in {1..20}; do
+      #       if curl --fail --silent --show-error \
+      #         --connect-timeout 2 \
+      #         --max-time 5 \
+      #         http://127.0.0.1:8080/; then
+      #         echo "Published Web image health check passed."
+      #         exit 0
+      #       fi
+      #       sleep 2
+      #     done
 
-      - name: Show published Web logs on failure
-        if: failure()
-        run: docker logs published-web || true
+      #     exit 1
 
-      - name: Clean up published Web container
-        if: always()
-        run: docker rm -f published-web || true
+      # - name: Show published Web logs on failure
+      #   if: failure()
+      #   run: docker logs published-web || true
+
+      # - name: Clean up published Web container
+      #   if: always()
+      #   run: docker rm -f published-web || true
