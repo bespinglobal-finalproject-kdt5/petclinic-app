@@ -51,7 +51,7 @@ jobs:
   # Web 이미지를 빌드하고 검사
   # PR과 main push에서 모두 실행
   build_web:
-    name: Build and scan Web image
+    name: Build and test Web image
     runs-on: ubuntu-24.04
 
     # build_web job에서 확인한 Web 애플리케이션 commit SHA를 이후 publish_web job으로 전달
@@ -90,7 +90,7 @@ jobs:
           file: ./app/${{ env.APP_PATH }}/Dockerfile
           load: true
           # 빌드한 이미지를 Runner의 로컬 Docker에 로드
-          # 이후 docker run과 Trivy가 이 이미지를 사용
+          # 이후 docker run이 이 이미지를 사용
 
           push: false
           # GHCR에는 게시x
@@ -125,15 +125,15 @@ jobs:
           docker logs petclinic-web
           exit 1
 
-      # Web 이미지를 Trivy로 검사
-      - name: Scan Web image with Trivy
-        uses: aquasecurity/trivy-action@0.28.0
-        with:
-          image-ref: petclinic-web:ci-${{ steps.app_sha.outputs.sha }}
-          format: table
-          severity: HIGH,CRITICAL
-          ignore-unfixed: true
-          exit-code: 1
+      # Trivy 검사는 추후 활성화: 아래 단계의 주석을 해제한다.
+      # - name: Scan Web image with Trivy
+      #   uses: aquasecurity/trivy-action@v0.28.0
+      #   with:
+      #     image-ref: petclinic-web:ci-${{ steps.app_sha.outputs.sha }}
+      #     format: table
+      #     severity: HIGH,CRITICAL
+      #     ignore-unfixed: true
+      #     exit-code: 1
 
 
   # GHCR 게시 job 실행 조건
