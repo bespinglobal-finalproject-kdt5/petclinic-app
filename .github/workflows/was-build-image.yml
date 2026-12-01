@@ -1,0 +1,279 @@
+# GitHub Actions 화면에 표시
+name: Build WAS image
+
+# 실행 조건
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'petclinic-docker/backend/**'
+      - '.github/workflows/was-build-image.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'petclinic-docker/backend/**'
+      - '.github/workflows/was-build-image.yml'
+
+  # 수동 설정 => 체크박스로 선택
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: "GHCR에 이미지를 게시할까요?"
+        required: true
+        type: boolean
+        default: false
+
+
+
+
+
+# 동시 실행 제어
+# 같은 브랜치에서 여러 workflow가 동시에 실행되면 이전 실행을 취소하고 최신 실행만 유지
+# PR에 commit을 빠르게 여러 번 push하면 이전 빌드는 취소되고 가장 최근 코드만 빌드
+# 이 이름을 기준으로 같은 그룹의 workflow가 동시에 실행되는지 판단
+concurrency:
+  group: petclinic-was-build-${{ github.ref }}
+  cancel-in-progress: true
+
+# workflow 전체에 적용되는 기본 권한
+# 저장소 코드 읽기 가능
+# 저장소 코드 수정 불가
+# GHCR 이미지 게시 불가
+permissions:
+  contents: read
+
+# 환경 변수
+env:
+  REGISTRY: ghcr.io # 이미지 게시 레지스트리
+  IMAGE_NAME: ghcr.io/bespinglobal-finalproject-kdt5/petclinic-was # 최종 was 이미지 이름
+  APP_REPOSITORY: ${{ github.repository }} # 이 workflow가 실행되는 앱 저장소
+  APP_PATH: petclinic-docker/backend # 도커파일과 was 소스가 있는 경로
+
+
+jobs:
+  # WAS 이미지를 빌드하고 검사
+  # PR과 main push에서 모두 실행
+  build_was:
+    name: Build and test WAS image
+    runs-on: ubuntu-24.04
+
+    # build_was job에서 확인한 WAS 애플리케이션 commit SHA를 이후 publish_was job으로 전달
+    # 게시 job에서도 빌드·검사한 것과 동일한 commit을 사용
+    outputs:
+      app_sha: ${{ steps.app_sha.outputs.sha }}
+
+
+    steps:
+      # 기본 checkout: push는 해당 commit, PR은 변경 사항이 반영된 merge commit을 가져옴
+      - name: Check out WAS application source
+        uses: actions/checkout@v4
+        with:
+          path: app
+
+      # checkout된 petclinic-app의 실제 commit SHA를 확인
+      - name: Get application commit SHA
+        id: app_sha
+        working-directory: app
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      # SHA 출력
+      - name: Print application commit SHA
+        run: |
+          echo "Application commit: ${{ steps.app_sha.outputs.sha }}"
+
+      # Docker 이미지를 빌드할 Buildx를 설정
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      # WAS 이미지 빌드
+      - name: Build WAS image
+        uses: docker/build-push-action@v6
+        with:
+          context: ./app/${{ env.APP_PATH }}
+          file: ./app/${{ env.APP_PATH }}/Dockerfile
+          load: true
+          # 빌드한 이미지를 Runner의 로컬 Docker에 로드
+          # 이후 docker run이 이 이미지를 사용
+
+          push: false
+          # GHCR에는 게시x
+
+          tags: petclinic-was:ci-${{ steps.app_sha.outputs.sha }}
+
+          # Docker 이미지 빌드 시간을 줄이기 위한 캐시 설정
+          cache-from: type=gha,scope=was
+          cache-to: type=gha,mode=max,scope=was
+
+      # 테스트 DB와 WAS가 통신할 Docker 네트워크
+      - name: Create CI Docker network
+        run: docker network create petclinic-ci
+
+      # CI에서만 사용하는 임시 PostgreSQL
+      - name: Start test PostgreSQL
+        run: |
+          docker run -d \
+            --name petclinic-postgres \
+            --network petclinic-ci \
+            --network-alias postgres \
+            -e POSTGRES_DB=petclinic \
+            -e POSTGRES_USER=petclinic \
+            -e POSTGRES_PASSWORD=1234 \
+            postgres:16
+
+      - name: Wait for PostgreSQL
+        run: |
+          for i in {1..30}; do
+            if docker exec petclinic-postgres \
+              pg_isready -U petclinic -d petclinic; then
+              exit 0
+            fi
+            sleep 2
+          done
+
+          docker logs petclinic-postgres
+          exit 1
+
+      # 방금 빌드한 WAS 이미지를 실제 컨테이너로 실행
+      # 게시 전에 로컬에서 빌드한 이미지실행
+      - name: Start WAS container
+        run: |
+          docker run -d \
+            --name petclinic-was \
+            -p 9966:9966 \
+            -e SERVER_PORT=9966 \
+            -e SERVER_SERVLET_CONTEXT_PATH=/petclinic \
+            -e MANAGEMENT_ENDPOINT_HEALTH_PROBES_ENABLED=true \
+            petclinic-was:ci-${{ steps.app_sha.outputs.sha }}
+
+
+      # 컨테이너가 정상적으로 실행되었는지 확인
+      # 5초 간격으로 최대 60회 실행
+      # 60번 모두 실패하면 컨테이너 로그 출력하고 job 실패 처리
+      - name: Check WAS health
+        run: |
+          for i in {1..60}; do
+            if curl --fail --silent http://127.0.0.1:9966/petclinic/actuator/health/liveness; then
+              exit 0
+            fi
+            sleep 5
+          done
+
+          docker logs petclinic-was
+          exit 1
+
+
+  # GHCR 게시 job 실행 조건
+  # push 이벤트, 대상 브랜치가 main, build_was이 성공했을 때
+  publish_was:
+    name: Publish WAS image to GHCR
+
+    # PR에서 GHCR 게시X
+    # 수동실행이고, 사용자가 게시 체크박스를 켰다면 게시 job 실행
+    if: >-
+      (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+      (github.event_name == 'workflow_dispatch' && inputs.publish == true)
+    needs: build_was
+
+    # 게시 job 권한
+    # contents: read: 소스 checkout
+    # packages: write: GHCR에 Docker 이미지 게시
+    # id-token: write: provenance 생성 등에 사용
+    # attestations: write: GitHub attestation 기록
+    environment: ghcr-approve
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write # 아래 GHCR에 로그인하려면 이 권한 필요
+      id-token: write
+      attestations: write
+
+    steps:
+      # 정확한 WAS commit checkout
+      - name: Check out exact WAS source commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.build_was.outputs.app_sha }}
+          path: app
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      # GitHub Actions의 기본 GITHUB_TOKEN으로 GHCR에 로그인
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # WAS 이미지 빌드 및 GHCR 게시
+      - name: Build and publish WAS image
+        id: publish
+        uses: docker/build-push-action@v6
+        with:
+          context: ./app/${{ env.APP_PATH }}
+          file: ./app/${{ env.APP_PATH }}/Dockerfile
+          push: true # 이미지 GHCR에 게시
+          tags: |
+            ${{ env.IMAGE_NAME }}:sha-${{ needs.build_was.outputs.app_sha }}
+          cache-from: type=gha,scope=was
+          cache-to: type=gha,mode=max,scope=was
+          provenance: mode=max
+          sbom: true
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ env.APP_REPOSITORY }}
+            org.opencontainers.image.revision=${{ needs.build_was.outputs.app_sha }}
+
+      - name: Print published image tag
+        run: |
+          echo "WAS image:"
+          echo "${{ env.IMAGE_NAME }}:sha-${{ needs.build_was.outputs.app_sha }}"
+          echo "Tag:"
+          echo "sha-${{ needs.build_was.outputs.app_sha }}"
+
+      # GHCR에 게시된 WAS 이미지를 태그로 다운로드
+      - name: Pull published WAS image
+        env:
+          IMAGE_REF: ${{ env.IMAGE_NAME }}:sha-${{ needs.build_was.outputs.app_sha }}
+        run: docker pull "$IMAGE_REF"
+
+      # 내려받은 이미지로 WAS 컨테이너 실행
+      - name: Start published WAS container
+        env:
+          IMAGE_REF: ${{ env.IMAGE_NAME }}:sha-${{ needs.build_was.outputs.app_sha }}
+        run: |
+          docker run -d \
+            --name published-was \
+            -p 127.0.0.1:9966:9966 \
+            -e SERVER_PORT=9966 \
+            -e SERVER_SERVLET_CONTEXT_PATH=/petclinic \
+            -e MANAGEMENT_ENDPOINT_HEALTH_PROBES_ENABLED=true \
+            "$IMAGE_REF"
+        # /petclinic/actuator/health/liveness : 앱의 생존 상태. 기본적으로 DB 연결은 포함하지 않음
+        # /petclinic/actuator/health : DB 등 등록된 구성요소를 포함한 종합 상태
+
+      # WAS 컨테이너 기동 확인
+      - name: Check published WAS health
+        run: |
+          for i in {1..60}; do
+            if curl --fail --silent --show-error \
+              --connect-timeout 2 \
+              --max-time 5 \
+              http://127.0.0.1:9966/petclinic/actuator/health/liveness; then
+              echo "Published WAS image health check passed."
+              exit 0
+            fi
+            sleep 5
+          done
+
+          exit 1
+
+      # 실패 시 컨테이너 로그 출력
+      - name: Show published WAS logs on failure
+        if: failure()
+        run: docker logs published-was || true
+
+      # 성공·실패와 관계없이 테스트 컨테이너 제거
+      - name: Clean up published WAS container
+        if: always()
+        run: docker rm -f published-was || true    
