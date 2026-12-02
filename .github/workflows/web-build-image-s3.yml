@@ -45,7 +45,8 @@ env:
 
 jobs:
   deploy_static:
-    name: Extract Web image and deploy static assetsㅇ
+    name: Extract Web image and deploy static assets
+    environment: s3-deploy
     # 자동실행 => s3 배포 job을 실행할지 결정하는
     if: >-
       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
@@ -128,7 +129,7 @@ jobs:
         with:
           # 저장소 Actions Secret에 등록할 AWS IAM 역할 ARN
           # 역할 trust policy에서 이 저장소와 main 브랜치의 OIDC subject를 허용해야 한다.
-          role-to-assume: ${{ secrets.AWS_FRONTEND_DEPLOY_ROLE_ARN }}
+          role-to-assume: ${{ secrets.AWS_WEB_BUILD_IMAGE_S3_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
           # 장기 Access Key 대신 임시 AWS 자격 증명을 후속 AWS CLI 단계에 제공한다.
 
