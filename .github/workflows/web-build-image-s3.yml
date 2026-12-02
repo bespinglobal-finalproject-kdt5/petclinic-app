@@ -1,7 +1,7 @@
 # 흐름
 # 입력한 이미지 태그 또는 digest로 GHCR에서 이미지 다운로드
 # 이미지의 /usr/share/nginx/html/에서 정적 파일 추출
-# index.html을 제외한 파일을 petclinic-prod-static S3 버킷에 업로드
+# 정적 파일을 먼저 업로드하고 index.html을 마지막에 S3에 업로드
 # CloudFront 캐시 무효화 및 완료 대기
 
 # GitHub 저장소의 Actions 목록에 표시되는 workflow 이름
@@ -116,6 +116,8 @@ jobs:
           docker create --name web-static-extract "$IMAGE_REF"
           # Web Dockerfile이 Angular 빌드 결과물을 넣은 경로에서 내용 전체를 복사한다.
           docker cp web-static-extract:/usr/share/nginx/html/. "$RUNNER_TEMP/web-from-image/"
+          # 화면 진입 파일이 없으면 업로드 전에 중단한다.
+          test -s "$RUNNER_TEMP/web-from-image/index.html"
           # index 외 업로드할 파일이 실제로 있는지 확인한다. 앱 기능 테스트는 아니다.
           asset_count=$(find "$RUNNER_TEMP/web-from-image" -type f ! -name index.html | wc -l)
           if [ "$asset_count" -eq 0 ]; then
@@ -133,7 +135,7 @@ jobs:
           aws-region: ${{ env.AWS_REGION }}
           # 장기 Access Key 대신 임시 AWS 자격 증명을 후속 AWS CLI 단계에 제공한다.
 
-      # 부분 이전: index.html은 EKS에 두고 기존 index가 참조할 이전 파일도 보존한다.
+      # 새 index.html이 참조할 정적 파일을 먼저 올리고 이전 파일도 보존한다.
       # assets에는 해시 없는 이름도 있으므로 전체 파일에 immutable을 적용하지 않는다.
       - name: Sync static assets to S3
         run: |
@@ -142,16 +144,22 @@ jobs:
             --cache-control "public, max-age=300" \
             --only-show-errors
 
+      - name: Upload index.html to S3
+        run: |
+          aws s3 cp "$RUNNER_TEMP/web-from-image/index.html" "s3://${S3_BUCKET}/index.html" \
+            --content-type "text/html; charset=utf-8" \
+            --cache-control "no-cache, max-age=0, must-revalidate" \
+            --only-show-errors
+
       - name: Invalidate CloudFront static paths
         id: invalidation
         # S3 업로드만으로 기존 CloudFront 캐시가 즉시 제거되지는 않는다.
-        # 인프라의 S3 라우팅 경로에 맞춰 assets·media·JS·CSS·favicon 캐시를 무효화한다.
+        # index.html과 SPA 화면 경로를 포함해 기존 캐시를 무효화한다.
         # 따옴표는 Runner 셸이 *를 로컬 파일명으로 확장하지 않도록 한다.
-        # index.html·API 경로는 이 배포 대상이 아니므로 포함하지 않는다.
         run: |
           invalidation_id=$(aws cloudfront create-invalidation \
             --distribution-id "$CLOUDFRONT_DISTRIBUTION_ID" \
-            --paths '/assets/*' '/media/*' '/*.js' '/*.css' '/favicon.ico' \
+            --paths '/*' \
             --query 'Invalidation.Id' --output text)
           # 생성된 무효화 요청 ID를 다음 대기 단계로 전달한다.
           echo "id=$invalidation_id" >> "$GITHUB_OUTPUT"
@@ -177,7 +185,7 @@ jobs:
             echo '## Web static assets deployment'
             echo "- Image: \`$IMAGE_REF\`"
             echo "- Destination: \`s3://${S3_BUCKET}/\`"
-            echo '- index.html: excluded (served by EKS)'
+            echo '- index.html: uploaded last (served by S3)'
             echo '- Previous assets: preserved (no --delete)'
             echo "- CloudFront invalidation: \`$INVALIDATION_ID\` (completed)"
           } >> "$GITHUB_STEP_SUMMARY"
