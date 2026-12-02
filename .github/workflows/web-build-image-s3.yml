@@ -16,15 +16,14 @@ on:
 
   workflow_dispatch:
     inputs:
-      # 전체 이미지 주소가 아닌 태그(v1, sha-...) 또는 sha256:...만 입력한다.
       image_tag:
         description: 'petclinic-web 태그'
         required: true # 입력이 필요한 항목
         default: v1 # 최초 표시 값이며, GHCR에 실제 존재하는 태그여야 한다.
+        # Build Web image 완료 후 실행되는 workflow_run에서는 default: v1을 사용하지 않음
         type: string
 
 permissions:
-  contents: read # 현재 저장소 내용 읽기 권한. 이 workflow는 checkout은 하지 않는다.
   packages: read # GITHUB_TOKEN으로 GHCR 패키지를 읽기 위한 권한
   id-token: write # GitHub OIDC 토큰 발급 허용. AWS 리소스 쓰기 권한 자체는 아니다.
   # 실제 AWS 권한은 아래에서 AssumeRole하는 IAM 역할의 정책으로 결정된다.
@@ -46,8 +45,7 @@ env:
 
 jobs:
   deploy_static:
-    name: Extract Web image and deploy static assets
-    # if: github.ref == 'refs/heads/main' # main을 선택한 수동 실행만 배포한다.
+    name: Extract Web image and deploy static assetsㅇ
     # 자동실행 => s3 배포 job을 실행할지 결정하는
     if: >-
       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
@@ -69,13 +67,32 @@ jobs:
           # 별도의 INFRA_REPO_TOKEN은 필요 없다. 앱 소스가 아닌 이미지를 읽기 때문이다.
           # private GHCR 패키지는 이 저장소에 Actions 읽기 접근을 허용해야 한다.
 
-      # 사용자 입력은 환경 변수로 전달하고 태그 또는 digest 형식을 검증한다.
+      # 자동 실행은 GHCR의 최신 vN 태그를 조회하고, 수동 실행은 입력한 태그 사용
       - name: Resolve Web image reference
         id: image
         env:
-          # IMAGE_TAG: ${{ inputs.image_tag }}
-          IMAGE_TAG: ${{ github.event_name == 'workflow_run' && format('sha-{0}', github.event.workflow_run.head_sha) || inputs.image_tag }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_IMAGE_TAG: ${{ inputs.image_tag }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          if [ "$EVENT_NAME" = "workflow_run" ]; then
+            latest_version=$(gh api --paginate \
+              "orgs/${GITHUB_REPOSITORY_OWNER}/packages/container/petclinic-web/versions?per_page=100" \
+              --jq '.[].metadata.container.tags[]?' \
+              | sed -nE 's/^v([0-9]+)$/\1/p' \
+              | sort -n \
+              | tail -n 1)
+
+            if [ -z "$latest_version" ]; then
+              echo 'No vN image tag found in GHCR.' >&2
+              exit 1
+            fi
+
+            IMAGE_TAG="v${latest_version}"
+          else
+            IMAGE_TAG="$INPUT_IMAGE_TAG"
+          fi
+
           if [[ "$IMAGE_TAG" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$ ]]; then
             image_ref="${IMAGE_NAME}:${IMAGE_TAG}"
           else
@@ -118,14 +135,6 @@ jobs:
       # 부분 이전: index.html은 EKS에 두고 기존 index가 참조할 이전 파일도 보존한다.
       # assets에는 해시 없는 이름도 있으므로 전체 파일에 immutable을 적용하지 않는다.
       - name: Sync static assets to S3
-        # sync: 로컬과 비교해 신규·변경 파일을 전송한다.
-        # --exclude: index.html은 업로드하지 않으며 기존 S3 index도 삭제하지 않는다.
-        # --cache-control: 새로 전송되는 객체에 300초(5분) 캐시 헤더를 기록한다.
-        # public은 캐시 허용 지시자이지 S3 버킷을 공개한다는 의미가 아니다.
-        # 기존 객체가 전송 대상이 아니면 Cache-Control만 변경되지는 않는다.
-        # --only-show-errors: 파일별 진행 메시지를 줄이고 오류를 표시한다.
-        # --delete를 의도적으로 생략하여 이전 버전 파일과 롤백 가능성을 보존한다.
-        # 오래된 파일 보관 비용은 증가하므로 정리 정책은 배포와 별도로 관리한다.
         run: |
           aws s3 sync "$RUNNER_TEMP/web-from-image/" "s3://${S3_BUCKET}/" \
             --exclude "index.html" \
