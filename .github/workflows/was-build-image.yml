@@ -206,6 +206,28 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      # GHCR에 이미 게시된 vN 태그 중 가장 큰 번호 다음 번호를 사용
+      - name: Calculate next image version
+        id: version
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          latest_version=$(gh api --paginate \
+            "orgs/${GITHUB_REPOSITORY_OWNER}/packages/container/petclinic-was/versions?per_page=100" \
+            --jq '.[].metadata.container.tags[]?' \
+            | sed -nE 's/^v([0-9]+)$/\1/p' \
+            | sort -n \
+            | tail -n 1)
+
+          if [ -z "$latest_version" ]; then
+            next_version=1
+          else
+            next_version=$((latest_version + 1))
+          fi
+
+          echo "tag=v${next_version}" >> "$GITHUB_OUTPUT"
+          echo "Next image tag: v${next_version}"
+
       # WAS 이미지 빌드 및 GHCR 게시
       - name: Build and publish WAS image
         id: publish
@@ -215,7 +237,7 @@ jobs:
           file: ./app/${{ env.APP_PATH }}/Dockerfile
           push: true # 이미지 GHCR에 게시
           tags: |
-            ${{ env.IMAGE_NAME }}:sha-${{ needs.build_was.outputs.app_sha }}
+            ${{ env.IMAGE_NAME }}:${{ steps.version.outputs.tag }}
           cache-from: type=gha,scope=was
           cache-to: type=gha,mode=max,scope=was
           provenance: mode=max
@@ -227,20 +249,20 @@ jobs:
       - name: Print published image tag
         run: |
           echo "WAS image:"
-          echo "${{ env.IMAGE_NAME }}:sha-${{ needs.build_was.outputs.app_sha }}"
+          echo "${{ env.IMAGE_NAME }}:${{ steps.version.outputs.tag }}"
           echo "Tag:"
-          echo "sha-${{ needs.build_was.outputs.app_sha }}"
+          echo "${{ steps.version.outputs.tag }}"
 
       # GHCR에 게시된 WAS 이미지를 태그로 다운로드
       - name: Pull published WAS image
         env:
-          IMAGE_REF: ${{ env.IMAGE_NAME }}:sha-${{ needs.build_was.outputs.app_sha }}
+          IMAGE_REF: ${{ env.IMAGE_NAME }}:${{ steps.version.outputs.tag }}
         run: docker pull "$IMAGE_REF"
 
       # 내려받은 이미지로 WAS 컨테이너 실행
       - name: Start published WAS container
         env:
-          IMAGE_REF: ${{ env.IMAGE_NAME }}:sha-${{ needs.build_was.outputs.app_sha }}
+          IMAGE_REF: ${{ env.IMAGE_NAME }}:${{ steps.version.outputs.tag }}
         run: |
           docker run -d \
             --name published-was \
