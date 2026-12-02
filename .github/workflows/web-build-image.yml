@@ -178,6 +178,28 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      # GHCR에 이미지 올릴 때 태그 업데이트
+      - name: Calculate next image version
+        id: version
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          latest_version=$(gh api --paginate \
+            "orgs/${GITHUB_REPOSITORY_OWNER}/packages/container/petclinic-web/versions?per_page=100" \
+            --jq '.[].metadata.container.tags[]?' \
+            | sed -nE 's/^v([0-9]+)$/\1/p' \
+            | sort -n \
+            | tail -n 1)
+
+          if [ -z "$latest_version" ]; then
+            next_version=1
+          else
+            next_version=$((latest_version + 1))
+          fi
+
+          echo "tag=v${next_version}" >> "$GITHUB_OUTPUT"
+          echo "Next image tag: v${next_version}"
+
       # Web 이미지 빌드 및 GHCR 게시
       - name: Build and publish Web image
         id: publish
@@ -187,7 +209,7 @@ jobs:
           file: ./app/${{ env.APP_PATH }}/Dockerfile
           push: true # 이미지 GHCR에 게시
           tags: |
-            ${{ env.IMAGE_NAME }}:sha-${{ needs.build_web.outputs.app_sha }}
+            ${{ env.IMAGE_NAME }}:${{ steps.version.outputs.tag }}
           cache-from: type=gha,scope=web
           cache-to: type=gha,mode=max,scope=web
           provenance: mode=max
@@ -199,9 +221,9 @@ jobs:
       - name: Print published image tag
         run: |
           echo "Web image:"
-          echo "${{ env.IMAGE_NAME }}:sha-${{ needs.build_web.outputs.app_sha }}"
+          echo "${{ env.IMAGE_NAME }}:${{ steps.version.outputs.tag }}"
           echo "tag:"
-          echo "sha-${{ needs.build_web.outputs.app_sha }}"
+          echo "${{ steps.version.outputs.tag }}"
 
 
       # # 흐름 : GHCR 게시 → 게시된 이미지 pull → 컨테이너 실행 → /healthz 확인 → 정리
