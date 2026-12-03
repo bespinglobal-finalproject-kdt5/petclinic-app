@@ -24,16 +24,12 @@ on:
         default: false
 
 
-
-
-
 # 동시 실행 제어
-# 같은 브랜치에서 여러 workflow가 동시에 실행되면 이전 실행을 취소하고 최신 실행만 유지
-# PR에 commit을 빠르게 여러 번 push하면 이전 빌드는 취소되고 가장 최근 코드만 빌드
+# PR 빌드는 이전 실행을 취소한다. main·수동 실행은 연결된 CD가 중간에 취소되지 않도록 유지한다.
 # 이 이름을 기준으로 같은 그룹의 workflow가 동시에 실행되는지 판단
 concurrency:
   group: petclinic-was-build-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # workflow 전체에 적용되는 기본 권한
 # 저장소 코드 읽기 가능
@@ -173,6 +169,9 @@ jobs:
       (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
       (github.event_name == 'workflow_dispatch' && inputs.publish == true)
     needs: build_was
+    # release 단계에서 저장한 이미지 주소를 다음 job에 전달한다.
+    outputs:
+      published_image: ${{ steps.release.outputs.published_image }}
 
     # 게시 job 권한
     # contents: read: 소스 checkout
@@ -246,12 +245,15 @@ jobs:
             org.opencontainers.image.source=https://github.com/${{ env.APP_REPOSITORY }}
             org.opencontainers.image.revision=${{ needs.build_was.outputs.app_sha }}
 
-      - name: Print published image tag
+      # GHCR 게시가 성공한 뒤 실제 게시한 전체 이미지 주소를 다음 job에 전달한다.
+      - name: Set published image reference
+        id: release # publish_was.outputs가 참조하는 단계 ID
+        env:
+          PUBLISHED_IMAGE: ${{ env.IMAGE_NAME }}:${{ steps.version.outputs.tag }}
         run: |
-          echo "WAS image:"
-          echo "${{ env.IMAGE_NAME }}:${{ steps.version.outputs.tag }}"
-          echo "Tag:"
-          echo "${{ steps.version.outputs.tag }}"
+          # 단계 output으로 저장한다. 단순 로그 출력과 달리 다른 job으로 전달할 수 있다.
+          echo "published_image=$PUBLISHED_IMAGE" >> "$GITHUB_OUTPUT"
+          echo "Published image: $PUBLISHED_IMAGE"
 
       # GHCR에 게시된 WAS 이미지를 태그로 다운로드
       - name: Pull published WAS image
@@ -299,3 +301,25 @@ jobs:
       - name: Clean up published WAS container
         if: always()
         run: docker rm -f published-was || true    
+
+  # publish_was와 같은 job 수준에 작성한다. 게시 성공 후 정확한 이미지로 CD를 호출한다.
+  deploy_was:
+    name: Create Kubernetes PR for published WAS image
+    needs: publish_was # 게시 job 전체가 성공해야 실행. 실패·생략되면 CD도 실행하지 않는다.
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      needs.publish_was.result == 'success' &&
+      needs.publish_was.outputs.published_image != ''
+
+    # 재사용 CD가 선언한 OIDC 토큰 권한을 호출자도 허용한다. 아직 AWS 인증 단계는 없다.
+    permissions:
+      id-token: write
+
+    # Runner와 eks-deploy 승인은 호출받는 CD 파일에 정의되어 있다.
+    uses: ./.github/workflows/was-deploy-aws-eks.yml
+    with:
+      published_image: ${{ needs.publish_was.outputs.published_image }}
+    # 필요한 Secret 하나만 명시적으로 전달한다. 다른 저장소 쓰기 권한은 이 토큰으로 인증한다.
+    secrets:
+      KUBERNETES_REPO_TOKEN: ${{ secrets.KUBERNETES_REPO_TOKEN }}

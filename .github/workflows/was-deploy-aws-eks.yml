@@ -1,0 +1,206 @@
+name: Deploy WAS to AWS EKS
+
+# 언제 실행하고 어떤 값을 받을지? Web CD와 같은 입력 구조를 사용한다.
+on:
+  # CI가 GHCR에 게시한 정확한 WAS 이미지 주소를 전달하며 이 CD를 호출한다.
+  # WAS CI의 deploy_was job이 게시 성공 후 이 입구로 이미지 주소와 Secret을 전달한다.
+  workflow_call:
+    inputs: # 호출할 때 받을 값
+      published_image:
+        description: '게시한 WAS 이미지 전체 주소'
+        required: true # 호출하는 CI가 전달
+        type: string
+    secrets:
+      KUBERNETES_REPO_TOKEN:
+        description: 'Kubernetes 저장소 코드 쓰기·PR 생성용 전용 GitHub 토큰'
+        required: true # 호출하는 CI에서 명시적으로 전달하거나 secrets: inherit 사용
+
+  # 기존 GHCR 이미지를 선택해 수동으로 다시 배포하는 입구
+  workflow_dispatch:
+    inputs:
+      image_tag:
+        description: '배포할 태그 [EX. v7]'
+        required: true # 입력이 필요한 항목
+        default: v1 # Web CD와 동일한 최초 표시 값. 최신 버전이 아니며 실제 존재하는 태그를 선택한다.
+        type: string
+
+# GitHub 토큰 권한. 실제 AWS·Kubernetes 접근 권한은 이후 Role·EKS 설정에서 별도로 허용한다.
+permissions:
+  # Runner가 AWS 인증용 GitHub OIDC 토큰을 요청할 수 있도록 허용한다.
+  id-token: write
+  # 다른 Kubernetes 저장소의 checkout은 아래 전용 토큰으로 인증한다.
+  # 이 permissions는 GITHUB_TOKEN용이며 전용 토큰의 권한을 늘려주지 않는다.
+  # 현재 GHCR 이미지를 Runner에서 pull하지 않으므로 packages: read는 부여하지 않는다.
+  # EKS의 private GHCR 이미지 인증은 클러스터의 imagePullSecrets로 별도 준비한다.
+
+
+# 같은 운영 WAS Deployment에 두 배포가 동시에 이미지 변경을 요청하지 않도록 제한한다.
+concurrency:
+  group: petclinic-was-eks-prod
+  cancel-in-progress: false # 새 배포가 들어와도 진행 중인 Pod 교체를 중간에 취소하지 않는다.
+  # 모든 대기 실행의 보존이나 실행 순서까지 보장하는 설정은 아니다.
+
+
+# 공통 배포 설정. SSM 전환 없이 기존 Terraform·Kubernetes 코드의 이름을 기준으로 작성한다.
+env:
+  IMAGE_NAME: ghcr.io/bespinglobal-finalproject-kdt5/petclinic-was
+  AWS_REGION: ap-northeast-2
+  # Terraform cluster_name 기본값이다. 실제 운영 클러스터 이름이 같은지 접속 준비 단계에서 확인한다.
+  EKS_CLUSTER_NAME: petclinic-prod-eks
+  K8S_NAMESPACE: petclinic # 기존 WAS Deployment의 namespace
+  WAS_DEPLOYMENT: was # 변경할 Deployment 이름
+  WAS_CONTAINER: was # Deployment 안에서 이미지를 변경할 컨테이너 이름
+
+
+# 이미지 변경 PR까지 생성한다. 자동 병합·SSM 호출·실제 EKS 배포는 아직 없다.
+jobs:
+  deploy_was:
+    name: Create WAS image update PR (EKS deployment not implemented)
+    # GitHub에서 이 Environment에 Required reviewers를 설정해야 승인 대기가 생긴다.
+    # 승인 규칙을 통과한 뒤 아래 steps가 실행된다.
+    environment: eks-deploy
+
+    # Web CD처럼 main의 push 또는 수동 실행만 허용하고 PR에서는 실행하지 않는다.
+    # workflow_call은 호출한 CI의 이벤트 문맥을 사용한다.
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+
+    # SSM 요청을 보낼 GitHub 제공 Runner다. 관리 EC2에 Runner를 설치하지 않는다.
+    # 이후 SSM이 관리 EC2에서 EKS 명령을 실행한다. Runner가 EKS에 직접 접속하지 않는다.
+    runs-on: ubuntu-24.04
+
+    steps:
+      # Web CD와 같은 구조로 자동·수동 입력을 전체 이미지 주소 하나로 정리한다.
+      - name: Resolve WAS image reference
+        id: image # 이후 단계에서 steps.image.outputs.ref로 결과를 읽는다.
+        env:
+          INPUT_PUBLISHED_IMAGE: ${{ inputs.published_image }} # CI가 전달한 전체 이미지 주소
+          INPUT_IMAGE_TAG: ${{ inputs.image_tag }} # 수동 실행에서 입력한 태그
+        run: |
+          if [ -n "$INPUT_PUBLISHED_IMAGE" ]; then
+            # CI가 게시한 주소를 그대로 사용한다. 최신 버전을 다시 조회하지 않는다.
+            published_image="$INPUT_PUBLISHED_IMAGE"
+          elif [[ "$INPUT_IMAGE_TAG" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$ ]]; then
+
+            # 예: ghcr.io/조직/petclinic-was + : + v7 → 전체 이미지 주소
+            published_image="${IMAGE_NAME}:${INPUT_IMAGE_TAG}"
+          else
+          
+            # 태그 형식만 확인한다. GHCR에 이미지가 실제 존재하는지는 아직 조회하지 않는다.
+            echo 'A published image or valid image tag is required.' >&2
+            exit 1
+          fi
+
+          # 같은 job의 다음 단계에 전달한다. 아직 YAML이나 EKS를 변경하지 않는다.
+          echo "ref=$published_image" >> "$GITHUB_OUTPUT"
+          echo "Selected WAS image: $published_image"
+
+      # 다음 단계에서 수정할 Kubernetes main 코드를 Runner 작업 폴더로 가져온다.
+      # public 저장소 읽기만 할 때와 달리, 이후 쓰기·PR 생성에 사용할 전용 인증을 준비한다.
+      - name: Check out Kubernetes repository
+        uses: actions/checkout@v4
+        with:
+          repository: bespinglobal-finalproject-kdt5/kubernetes
+          ref: main
+          path: kubernetes-repo # Runner 내부 폴더. 로컬 개발자의 Kubernetes 폴더가 아니다.
+          token: ${{ secrets.KUBERNETES_REPO_TOKEN }}
+          # 토큰을 Git 설정에 남기지 않는다. 이후 push·PR 단계에서 별도로 인증해야 한다.
+          persist-credentials: false
+
+      # Runner의 작업 사본만 수정한다. GitHub 원격 저장소나 EKS에는 아직 반영하지 않는다.
+      - name: Update WAS Deployment image
+        env:
+          PUBLISHED_IMAGE: ${{ steps.image.outputs.ref }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          from pathlib import Path
+
+          manifest = Path("kubernetes-repo/apps/was/deployment.yaml")
+          published_image = os.environ["PUBLISHED_IMAGE"]
+          container = re.escape(os.environ["WAS_CONTAINER"])
+
+          # 이 WAS 이미지의 태그 주소만 허용한다. 다른 이미지나 줄바꿈 입력은 거부한다.
+          expected = re.escape(os.environ["IMAGE_NAME"]) + r":[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}"
+          if not re.fullmatch(expected, published_image):
+              raise SystemExit("Expected a tagged image from the configured WAS image repository.")
+
+          # 현재 매니페스트의 'name: was → 주석/빈 줄 → image:' 구조를 대상으로 한다.
+          # 파일 전체를 YAML로 다시 출력하지 않아 다른 설정·주석·들여쓰기를 보존한다.
+          text = manifest.read_text(encoding="utf-8")
+          pattern = re.compile(
+              rf"(^ *- +name: *{container} *(?:#[^\n]*)?\n"
+              r"(?: *(?:#[^\n]*)?\n)* *image: *)([^\s#]+)",
+              re.MULTILINE,
+          )
+          matches = list(pattern.finditer(text))
+          # 구조가 달라지거나 대상이 여러 개면 잘못 수정하지 않고 중단한다.
+          if len(matches) != 1:
+              raise SystemExit("Expected exactly one WAS container image in the current manifest layout.")
+
+          old_image = matches[0].group(2)
+          updated = pattern.sub(lambda match: match.group(1) + published_image, text)
+          if updated != text:
+              manifest.write_text(updated, encoding="utf-8")
+          print(f"WAS image: {old_image} -> {published_image}")
+          print("Runner working copy only; no commit, PR, or EKS deployment performed.")
+          PY
+
+      # 변경한 YAML만 별도 브랜치에 커밋하고 main 대상 PR을 생성한다. 자동 병합하지 않는다.
+      - name: Commit WAS image update and create PR
+        id: manifest_pr
+        working-directory: kubernetes-repo
+        env:
+          GH_TOKEN: ${{ secrets.KUBERNETES_REPO_TOKEN }} # Git push·PR 생성 인증
+          PUBLISHED_IMAGE: ${{ steps.image.outputs.ref }}
+          GH_PROMPT_DISABLED: '1' # Runner에서 대화형 입력을 기다리지 않는다.
+        run: |
+          # main과 같은 이미지라 변경이 없으면 빈 커밋·PR을 만들지 않는다.
+          if git diff --quiet -- apps/was/deployment.yaml; then
+            echo 'No WAS image change; skip commit and PR creation.'
+            echo 'created=false' >> "$GITHUB_OUTPUT"
+            echo 'WAS image already matches Kubernetes main; no PR created. No EKS deployment performed.' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          # 실행 ID와 재실행 번호로 브랜치를 구분한다. 기존 브랜치를 강제로 덮어쓰지 않는다.
+          branch="cd/was-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          git switch -c "$branch"
+          git config --local user.name 'github-actions[bot]'
+          git config --local user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -- apps/was/deployment.yaml
+          git commit -m "chore(was): update image to ${PUBLISHED_IMAGE##*:}"
+          manifest_commit=$(git rev-parse HEAD)
+
+          # checkout은 인증을 보존하지 않았으므로 이 push에서만 GH_TOKEN으로 인증한다.
+          # 토큰 값을 URL·Git 설정·로그에 직접 기록하지 않는다.
+          git -c credential.helper= -c 'credential.helper=!gh auth git-credential' \
+            push origin "$branch"
+
+          # PR 본문에 정확한 이미지·변경 커밋·원본 Actions 실행을 기록한다.
+          printf -v pr_body 'Image: %s\nManifest commit: %s\nActions run: %s/%s/actions/runs/%s\n\nOnly the WAS image value is changed. This PR does not deploy to EKS or merge automatically.' \
+            "$PUBLISHED_IMAGE" "$manifest_commit" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID"
+          pr_url=$(gh pr create \
+            --repo bespinglobal-finalproject-kdt5/kubernetes \
+            --base main \
+            --head "$branch" \
+            --title "chore(was): deploy ${PUBLISHED_IMAGE##*:}" \
+            --body "$pr_body")
+
+          # 같은 job의 후속 단계와 사람이 확인할 Summary에 결과를 남긴다.
+          # 이 커밋은 PR 브랜치의 커밋이며 병합 후 main의 커밋과는 다를 수 있다.
+          echo 'created=true' >> "$GITHUB_OUTPUT"
+          echo "branch=$branch" >> "$GITHUB_OUTPUT"
+          echo "commit=$manifest_commit" >> "$GITHUB_OUTPUT"
+          echo "pr_url=$pr_url" >> "$GITHUB_OUTPUT"
+          {
+            echo '## WAS image update PR'
+            echo "- Image: $PUBLISHED_IMAGE"
+            echo "- Branch: $branch"
+            echo "- Manifest commit: $manifest_commit"
+            echo "- PR: $pr_url"
+            echo '- Automatic merge: not configured'
+            echo '- EKS deployment: not performed'
+          } >> "$GITHUB_STEP_SUMMARY"
