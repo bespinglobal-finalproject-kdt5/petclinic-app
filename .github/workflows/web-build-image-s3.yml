@@ -39,9 +39,6 @@ concurrency:
 # 모든 단계에서 공유하는 설정. 이미지 이름에는 태그나 digest를 붙이지 않는다.
 env:
   IMAGE_NAME: ghcr.io/bespinglobal-finalproject-kdt5/petclinic-web
-  AWS_REGION: ap-northeast-2 # 서울 리전
-  S3_BUCKET: petclinic-prod-static # 이미 생성된 정적 파일용 버킷
-  CLOUDFRONT_DISTRIBUTION_ID: E2S61J2S8GRLW5 # 캐시를 비울 기존 배포 ID
 
 jobs:
   deploy_static:
@@ -59,6 +56,18 @@ jobs:
     timeout-minutes: 20 # 다운로드·업로드·캐시 무효화 대기를 포함한 전체 job 제한
 
     steps:
+      - name: Read current web deployment target
+        env:
+          TARGET_JSON: ${{ vars.WEB_DEPLOY_TARGET }}
+        run: |
+          jq -er '
+            select((.account_id | test("^[0-9]{12}$")) and
+                   (.region | test("^[a-z0-9-]+$")) and
+                   (.bucket | test("^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$")) and
+                   (.distribution_id | test("^[A-Z0-9]+$")))
+            | "WEB_AWS_ACCOUNT=\(.account_id)\nAWS_REGION=\(.region)\nS3_BUCKET=\(.bucket)\nCLOUDFRONT_DISTRIBUTION_ID=\(.distribution_id)"
+          ' <<< "${TARGET_JSON:?Set WEB_DEPLOY_TARGET in s3-deploy}" >> "$GITHUB_ENV"
+
       - name: Log in to GHCR
         uses: docker/login-action@v3
         with:
@@ -133,6 +142,7 @@ jobs:
           # 역할 trust policy에서 이 저장소와 main 브랜치의 OIDC subject를 허용해야 한다.
           role-to-assume: ${{ secrets.AWS_WEB_BUILD_IMAGE_S3_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
+          allowed-account-ids: ${{ env.WEB_AWS_ACCOUNT }}
           # 장기 Access Key 대신 임시 AWS 자격 증명을 후속 AWS CLI 단계에 제공한다.
 
       # 새 index.html이 참조할 정적 파일을 먼저 올리고 이전 파일도 보존한다.

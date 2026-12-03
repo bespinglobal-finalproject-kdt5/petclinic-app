@@ -29,3 +29,7 @@ EKS·DB 담당자는 서울 VPC 1의 서브넷 ID를 운영 루트 출력에서 
 | CIDR·라우팅·태그 확인 | [서브넷과 EKS 연결 규칙](infra/envs/aws-prod/SUBNET-RULES.md) · [서비스 VPC를 /22로 정한 근거](infra/NETWORK.md#cidr-선정-근거) · [공통 태그](infra/TAGS.md) |
 | 로컬 검사, PR, 운영 state 처리 | [팀 작업 절차](CONTRIBUTING.md) · [Terraform CI](.github/workflows/terraform-check.yml) · [공유 state 운영 기준](infra/STATE.md) |
 | 후속 설계 확인 | [Azure DR 예약 대역](infra/envs/azure-dr/README.md) · [정적 웹·로그용 S3 설계안](docs/architecture/planned-s3-storage.md) |
+
+### CloudFront 정적 웹 배포 대상
+
+petclinic-infra의 서비스 적용 후 해당 저장소에서 `scripts/publish-web-target.sh bespinglobal-finalproject-kdt5/petclinic-app`을 실행해 s3-deploy GitHub Environment에 `WEB_DEPLOY_TARGET`을 게시한다. 이 값을 먼저 게시한 후 workflow 변경을 병합한다. GitHub Actions는 여기서 account_id, region, bucket, distribution_id를 읽고 기존 `AWS_WEB_BUILD_IMAGE_S3_ROLE_ARN`으로 일시 자격 증명을 받는다. 버킷명·배포 ID를 추측하거나 예전 운영값으로 대체하지 않는다.
