@@ -1,0 +1,231 @@
+name: Deploy Web to AWS S3
+
+# 언제 실행하고 어떤 값을 받을지?
+on:
+  # CI가 CD를 호출
+  # 왜 호출해?
+  # -> CI가 Web v8을 GHCR에 게시
+  # -> “방금 만든 v8을 배포해”라고 CD 호출
+  # -> published_image에 v8의 전체 주소 전달
+  workflow_call:
+    inputs: # 호출할 때 받을 값
+      published_image:
+        description: '게시한 Web 이미지 전체 주소'
+        required: true # 호출하는 CI가 전달
+        type: string
+
+  # 수동 CD 실행
+  workflow_dispatch:
+    inputs:
+      image_tag:
+        description: '배포할 태그 [EX. v7]'
+        required: true # 입력이 필요한 항목
+        default: v1 # 최초 표시 값. 최신 버전X
+        type: string
+
+
+permissions:
+  # GITHUB_TOKEN으로 GHCR 패키지를 읽도록 허용. 이미지를 가져오기만 하므로 read
+  packages: read
+
+  # Runner가 GitHub에 OIDC 신원 토큰 발급을 요청할 수 있도록 허용
+  # 여기서 write는 S3에 쓰거나 AWS를 변경할 권한이 아닙니다. OIDC 토큰을 요청하는 권한
+  id-token: write 
+
+
+# 같은 대상의 동시 배포 제한
+# 같은 S3 버킷에 두 배포가 동시에 파일을 올려 섞이는 상황 막기 위함
+# 순서가 뒤섞여 최종 index.html이 이전 버전으로 덮이거나, 같은 이름의 파일이 다른 버전으로 섞이는 것을 방지
+concurrency:
+  group: petclinic-web-static-s3-prod
+  cancel-in-progress: false # 새 배포가 들어와도 진행 중인 배포 취소X
+
+
+# 공통 배포 설정
+env:
+  IMAGE_NAME: ghcr.io/bespinglobal-finalproject-kdt5/petclinic-web
+
+# 이미 게시된 Web 이미지를 가져와 S3에 배포
+jobs:
+  deploy_static: # 작업ID
+    name: Deploy Web static assets
+    environment: s3-deploy # 필수 승인자가 설정되어있으면 JOB 시작 전 승인 대기
+
+    # 실행 기준이 main이고, 원래 이벤트가 push 또는 수동 실행일 때만 허용
+    # 이미 호출된 JOB을 실행할지 판단
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+
+    
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15 # job 실행이 15분을 넘으면 중단
+
+    steps:
+      # 인프라 재구축 후에는 같은 GitHub 변수에 새 버킷과 CloudFront ID를 게시한다.
+      - name: Read current web deployment target
+        env:
+          TARGET_JSON: ${{ vars.WEB_DEPLOY_TARGET }}
+        run: |
+          jq -er '
+            select((.account_id | test("^[0-9]{12}$")) and
+                   (.region | test("^[a-z0-9-]+$")) and
+                   (.bucket | test("^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$")) and
+                   (.distribution_id | test("^[A-Z0-9]+$")))
+            | "WEB_AWS_ACCOUNT=\(.account_id)\nAWS_REGION=\(.region)\nS3_BUCKET=\(.bucket)\nCLOUDFRONT_DISTRIBUTION_ID=\(.distribution_id)"
+          ' <<< "${TARGET_JSON:?Set WEB_DEPLOY_TARGET in s3-deploy}" >> "$GITHUB_ENV"
+
+      # Runner가 private 이미지를 가져올 수 있도록 GHCR에 로그인
+      # 이미지 다운로드 인증이지 AWS 인증이 아니다.
+      # 로그인을 하는 이유? Runner가 GHCR의 비공개 Web 이미지를 PULL할 권한을 얻기 위해서
+      # Runner는 매번 준비되는 실행 환경이라, 내 컴퓨터나 이전 CI에서 로그인했다고 자동으로 로그인되어 있지 않음
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }} # workflow를 실행한 GitHub 사용자
+          password: ${{ secrets.GITHUB_TOKEN }} # GitHub에서 자동 발급하는 job용 토큰
+          # private GHCR 패키지는 이 저장소에 Actions 읽기 접근을 허용해야 한다.
+
+      # 배포할 이미지 주소 결정
+      - name: Resolve Web image reference
+        id: image
+        env:
+          # 자동: published_image  = CI가 전체 주소를 이미 알고 있음
+          # 수동: image_tag = v7 같은 태그
+          INPUT_PUBLISHED_IMAGE: ${{ inputs.published_image }}
+          INPUT_IMAGE_TAG: ${{ inputs.image_tag }}
+
+        # 자동·수동 입력 중 사용할 값을 골라, 최종 이미지 주소 하나를 만드는 코드
+        run: |
+          # 전체 이미지 주소가 들어왔다면 그대로 사용
+          # CI가 게시한 정확한 이미지를 사용한다. 최신 버전을 다시 조회하지 않는다.
+          if [ -n "$INPUT_PUBLISHED_IMAGE" ]; then
+            published_image="$INPUT_PUBLISHED_IMAGE"
+
+          # 전체 주소가 없으면 수동 태그 확인 [v7, v1.2.0 등은 허용하고 공백이 들어간 태그는 거부]
+          elif [[ "$INPUT_IMAGE_TAG" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$ ]]; then
+          
+            # 태그를 이미지 이름과 연결
+            # ghcr.io/조직/petclinic-web + : + v7
+            # → ghcr.io/조직/petclinic-web:v7
+            published_image="${IMAGE_NAME}:${INPUT_IMAGE_TAG}"
+
+          # 둘 다 사용못하면 중단  
+          else
+            echo 'A published image or valid image tag is required.' >&2
+            exit 1
+          fi
+
+          # 최종 주소를 ref라는 단계 출력값으로 저장
+          echo "ref=$published_image" >> "$GITHUB_OUTPUT"
+
+      # Web 이미지를 내려받아, 그 안의 HTML·JS·CSS를 Runner의 임시 폴더로 꺼내는 작업입니다. 아직 S3에 업로드X
+      - name: Pull image and extract static files
+        env: # 사용할 이미지 주소 받기
+          PUBLISHED_IMAGE: ${{ steps.image.outputs.ref }}
+
+        run: |
+          # GHCR에 있는 이미지를 Runner의 Docker로 다운로드합니다. 내 컴퓨터에 받는 것X
+          docker pull "$PUBLISHED_IMAGE"
+
+          # Runner의 임시 디렉터리 안에 web-from-image 폴더 생성
+          mkdir -p "$RUNNER_TEMP/web-from-image"
+
+          # 파일시스템만 준비하고 실행하지 않는다.
+          docker create --name web-static-extract "$PUBLISHED_IMAGE"
+
+          # Web Dockerfile이 Angular 빌드 결과물을 넣은 경로에서 내용 전체를 복사한다.
+          docker cp web-static-extract:/usr/share/nginx/html/. "$RUNNER_TEMP/web-from-image/"
+
+          # 화면 진입 파일이 없으면 업로드 전에 중단한다.
+          test -s "$RUNNER_TEMP/web-from-image/index.html"
+
+          # index 외 업로드할 파일이 실제로 있는지 확인한다. 앱 기능 테스트는 아니다.
+          asset_count=$(find "$RUNNER_TEMP/web-from-image" -type f ! -name index.html | wc -l)
+          if [ "$asset_count" -eq 0 ]; then
+            echo 'No static assets extracted; stop deployment.' >&2
+            exit 1
+          fi
+          echo "Extracted static files: $asset_count"
+
+
+
+      # 배포 역할이 WEB_DEPLOY_TARGET에 지정된 AWS 계정에 속하는지 로그인 단계에서 확인한다.
+      - name: Configure AWS credentials with OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+
+          # Secret에서 사용할 Role의 주소(ARN)를 읽는다. Access Key나 비밀번호가 아니다.
+          role-to-assume: ${{ secrets.AWS_WEB_BUILD_IMAGE_S3_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          allowed-account-ids: ${{ env.WEB_AWS_ACCOUNT }}
+
+      # 새 index.html이 참조할 정적 파일을 먼저 올리고 이전 파일도 보존한다.
+      # assets에는 해시 없는 이름도 있으므로 전체 파일에 immutable을 적용하지 않는다.
+      - name: Sync static assets to S3
+        run: |
+          aws s3 sync "$RUNNER_TEMP/web-from-image/" "s3://${S3_BUCKET}/" \
+            --exclude "index.html" \
+            --cache-control "public, max-age=300" \
+            --only-show-errors
+
+
+      - name: Upload index.html to S3
+        run: |
+          aws s3 cp "$RUNNER_TEMP/web-from-image/index.html" "s3://${S3_BUCKET}/index.html" \
+            --content-type "text/html; charset=utf-8" \
+            --cache-control "no-cache, max-age=0, must-revalidate" \
+            --only-show-errors
+            
+
+      # CloudFront 캐시 무효화를 요청
+      - name: Invalidate CloudFront static paths
+        id: invalidation
+        # S3 업로드만으로 기존 CloudFront 캐시가 즉시 제거되지는 않는다.
+        # index.html과 SPA 화면 경로를 포함해 기존 캐시를 무효화한다.
+        # 따옴표는 Runner 셸이 *를 로컬 파일명으로 확장하지 않도록 한다.
+        run: |
+          invalidation_id=$(aws cloudfront create-invalidation \
+            --distribution-id "$CLOUDFRONT_DISTRIBUTION_ID" \
+            --paths '/*' \
+            --query 'Invalidation.Id' --output text)
+          # 생성된 무효화 요청 ID를 다음 대기 단계로 전달한다.
+          echo "id=$invalidation_id" >> "$GITHUB_OUTPUT"
+
+
+      - name: Wait for CloudFront invalidation
+        env:
+          INVALIDATION_ID: ${{ steps.invalidation.outputs.id }}
+        run: |
+          # 요청 접수만으로 성공 처리하지 않고 무효화 상태가 Completed가 될 때까지 대기한다.
+          # 브라우저에 이미 저장된 캐시는 이 명령으로 직접 제거되지 않는다.
+          aws cloudfront wait invalidation-completed \
+            --distribution-id "$CLOUDFRONT_DISTRIBUTION_ID" \
+            --id "$INVALIDATION_ID"
+
+
+      # 배포 결과를 GitHub Actions 실행 화면에 사람이 읽기 쉽게 기록
+      - name: Write deployment summary
+        env:
+          # 이번에 배포한 이미지 주소
+          PUBLISHED_IMAGE: ${{ steps.image.outputs.ref }}
+
+          # 이번 CloudFront 무효화 요청 ID
+          INVALIDATION_ID: ${{ steps.invalidation.outputs.id }}
+        
+        # GitHub가 이 내용을 읽어 Actions 실행의 Summary 화면에 Markdown으로 표시
+        run: |
+          {
+            echo '## Web static assets deployment'
+            echo "- Image: \`$PUBLISHED_IMAGE\`"
+            echo "- Destination: \`s3://${S3_BUCKET}/\`"
+            echo '- index.html: uploaded last (served by S3)'
+            echo '- Previous assets: preserved (no --delete)'
+            echo "- CloudFront invalidation: \`$INVALIDATION_ID\` (completed)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # 파일 추출에 사용한 임시 컨테이너를 삭제하는 마무리 작업
+      - name: Clean up extraction container
+        if: always() # 앞의 배포 단계가 성공했든 실패했든 정리를 시도
+        run: docker rm -f web-static-extract || true # S3 업로드가 실패해도 만들어둔 컨테이너는 제거
