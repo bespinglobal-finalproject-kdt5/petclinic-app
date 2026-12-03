@@ -34,6 +34,6 @@ EKS·DB 담당자는 서울 VPC 1의 서브넷 ID를 운영 루트 출력에서 
 
 웹 빌드가 GHCR에 게시한 이미지 주소를 `web-deploy-aws-s3.yml`에 전달한다. 수동 배포에서는 지정한 이미지 태그를 사용한다.
 
-petclinic-infra의 서비스 적용 후 해당 저장소에서 `scripts/publish-web-target.sh bespinglobal-finalproject-kdt5/petclinic-app`을 실행해 s3-deploy GitHub Environment에 `WEB_DEPLOY_TARGET`을 게시한다. 이 값을 먼저 게시한 후 workflow 변경을 병합한다. GitHub Actions는 여기서 account_id, region, bucket, distribution_id를 읽고 기존 `AWS_WEB_BUILD_IMAGE_S3_ROLE_ARN`으로 일시 자격 증명을 받는다. 버킷명·배포 ID를 추측하거나 예전 운영값으로 대체하지 않는다.
+웹 배포는 `s3-deploy` GitHub Environment의 `WEB_DEPLOY_TARGET`에서 `account_id`, `region`, `bucket`, `distribution_id`를 읽고 `AWS_WEB_BUILD_IMAGE_S3_ROLE_ARN` 역할로 로그인한다. 인프라 재구축으로 대상이 바뀌면 다음 웹 배포 전에 이 변수와 petclinic-infra의 Terraform 출력 `web_deploy`를 대조한다.
 
-Kubernetes 배포 작업은 RDS 주소와 내부 ALB 설정을 별도의 SSM 경로에서 읽는다. 이 저장소의 정적 웹 배포 역할에는 해당 SSM 경로를 읽을 권한이 필요하지 않다. 웹 배포 대상을 바꿀 때는 INFRA의 게시 스크립트로 `WEB_DEPLOY_TARGET`을 갱신한다.
+Kubernetes 배포 작업은 RDS 주소와 내부 ALB 설정을 별도의 SSM 경로에서 읽는다. 이 저장소의 정적 웹 배포 역할에는 해당 SSM 경로를 읽을 권한이 필요하지 않다.
