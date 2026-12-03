@@ -44,10 +44,6 @@ concurrency:
 # 공통 배포 설정
 env:
   IMAGE_NAME: ghcr.io/bespinglobal-finalproject-kdt5/petclinic-web
-  AWS_REGION: ap-northeast-2
-  S3_BUCKET: petclinic-prod-static
-  # CloudFront ID는 아래 Terraform output 조회 단계에서 GITHUB_ENV로 전달한다.
-
 
 # 이미 게시된 Web 이미지를 가져와 S3에 배포
 jobs:
@@ -66,26 +62,18 @@ jobs:
     timeout-minutes: 15 # job 실행이 15분을 넘으면 중단
 
     steps:
-      # CloudFront ID를 조회할 Terraform 설정을 Runner로 가져온다.
-      - name: Check out infra repository
-        uses: actions/checkout@v4
-        with:
-          repository: bespinglobal-finalproject-kdt5/petclinic-infra
-          ref: main
-          path: infra-repo
-
-          # 조회 작업만 하므로 Git 인증 정보를 남기지 않는다.
-          persist-credentials: false
-
-      # 인프라 CI와 같은 버전의 Terraform CLI를 이 CD Runner에도 준비한다.
-      # 도구 설치만 수행하며 인프라를 생성·변경하는 terraform apply는 실행하지 않는다.
-      - name: Set up Terraform
-        uses: hashicorp/setup-terraform@v4.0.1
-        with:
-          terraform_version: '1.12.2'
-          # 이후 output -raw 결과를 셸 변수로 받을 때 래퍼 없이 CLI를 실행한다.
-          terraform_wrapper: false
-
+      # 인프라 재구축 후에는 같은 GitHub 변수에 새 버킷과 CloudFront ID를 게시한다.
+      - name: Read current web deployment target
+        env:
+          TARGET_JSON: ${{ vars.WEB_DEPLOY_TARGET }}
+        run: |
+          jq -er '
+            select((.account_id | test("^[0-9]{12}$")) and
+                   (.region | test("^[a-z0-9-]+$")) and
+                   (.bucket | test("^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$")) and
+                   (.distribution_id | test("^[A-Z0-9]+$")))
+            | "WEB_AWS_ACCOUNT=\(.account_id)\nAWS_REGION=\(.region)\nS3_BUCKET=\(.bucket)\nCLOUDFRONT_DISTRIBUTION_ID=\(.distribution_id)"
+          ' <<< "${TARGET_JSON:?Set WEB_DEPLOY_TARGET in s3-deploy}" >> "$GITHUB_ENV"
 
       # Runner가 private 이미지를 가져올 수 있도록 GHCR에 로그인
       # 이미지 다운로드 인증이지 AWS 인증이 아니다.
@@ -97,7 +85,6 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }} # workflow를 실행한 GitHub 사용자
           password: ${{ secrets.GITHUB_TOKEN }} # GitHub에서 자동 발급하는 job용 토큰
-          # GHCR 로그인에는 GITHUB_TOKEN을 사용한다. 인프라 checkout용 토큰과는 별개다.
           # private GHCR 패키지는 이 저장소에 Actions 읽기 접근을 허용해야 한다.
 
       # 배포할 이미지 주소 결정
@@ -164,50 +151,15 @@ jobs:
 
 
 
-      # 기존 AWS 인증을 그대로 사용한다. state 조회용 로그인을 따로 추가하는 것이 아니다.
-      # GitHub OIDC 토큰은 Runner의 신원 증명이며, S3 접근 권한 자체는 아니다.
-      # → AWS가 OIDC 신원을 Role의 Trust Policy와 대조
-      # → 허용되면 해당 Role의 임시 AWS 자격 증명 발급
-      # → 뒤의 AWS CLI와 향후 Terraform backend 조회가 같은 자격 증명 사용
-      # 이 job은 s3-deploy Environment를 사용하므로 Trust Policy도 실제 OIDC 신원에 맞춰야 한다.
+      # 배포 역할이 WEB_DEPLOY_TARGET에 지정된 AWS 계정에 속하는지 로그인 단계에서 확인한다.
       - name: Configure AWS credentials with OIDC
         uses: aws-actions/configure-aws-credentials@v4
         with:
 
           # Secret에서 사용할 Role의 주소(ARN)를 읽는다. Access Key나 비밀번호가 아니다.
           role-to-assume: ${{ secrets.AWS_WEB_BUILD_IMAGE_S3_ROLE_ARN }}
-          # env에 정의한 AWS 지역(ap-northeast-2)을 사용한다.
           aws-region: ${{ env.AWS_REGION }}
-
-      # checkout한 AWS 운영 설정의 backend.tf를 읽어 기존 S3 state 연결을 준비한다.
-      # 초기화 대상은 Runner의 작업 폴더다. 기존 AWS 인프라나 S3 state를 삭제·재생성하지 않는다.
-      # 일반 init은 모듈·provider도 준비할 수 있다. apply나 state migration은 실행하지 않는다.
-      - name: Initialize Terraform backend
-        run: |
-          terraform -chdir=infra-repo/infra/envs/aws-prod init \
-            -input=false \
-            -no-color
-
-      # state에서 CloudFront ID를 읽고, 뒤의 캐시 무효화 단계에 전달하는 코드
-      - name: Read CloudFront distribution ID from Terraform
-        run: |
-          # state의 Cloudfront ID를 조회
-          cloudfront_id=$(terraform -chdir=infra-repo/infra/envs/aws-prod output \
-            -raw -no-color cloudfront_distribution_id)
-
-          # 비어 있거나 잘못된 값이면 S3 업로드 전에 중단
-          if [[ ! "$cloudfront_id" =~ ^[A-Z0-9]+$ ]]; then
-            echo 'Terraform output did not return a valid CloudFront distribution ID.' >&2
-            exit 1
-          fi
-
-          # GitHub가 준비한 환경 변수 전달용 파일에 다음 내용을 기록
-          # 환경 변수 전달용 파일이 어디있음? => 내 프로젝트 안이 아니라, GitHub Actions가 실행 중인 Runner의 임시 폴더에 있음 (GitHub가 자동으로 만들어줘요.)
-          echo "CLOUDFRONT_DISTRIBUTION_ID=$cloudfront_id" >> "$GITHUB_ENV"
-
-          # 로그에 표시
-          echo "CloudFront distribution: $cloudfront_id"
-
+          allowed-account-ids: ${{ env.WEB_AWS_ACCOUNT }}
 
       # 새 index.html이 참조할 정적 파일을 먼저 올리고 이전 파일도 보존한다.
       # assets에는 해시 없는 이름도 있으므로 전체 파일에 immutable을 적용하지 않는다.
