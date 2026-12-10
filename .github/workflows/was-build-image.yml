@@ -135,10 +135,16 @@ jobs:
         run: |
           docker run -d \
             --name petclinic-was \
+            --network petclinic-ci \
             -p 9966:9966 \
             -e SERVER_PORT=9966 \
             -e SERVER_SERVLET_CONTEXT_PATH=/petclinic \
             -e MANAGEMENT_ENDPOINT_HEALTH_PROBES_ENABLED=true \
+            -e SPRING_PROFILES_ACTIVE=postgres,spring-data-jpa \
+            -e SPRING_DATASOURCE_URL=jdbc:postgresql://postgres:5432/petclinic \
+            -e SPRING_DATASOURCE_USERNAME=petclinic \
+            -e SPRING_DATASOURCE_PASSWORD=1234 \
+            -e SPRING_DATASOURCE_HIKARI_CONNECTION_TIMEOUT=1000 \
             petclinic-was:ci-${{ steps.app_sha.outputs.sha }}
 
 
@@ -155,6 +161,27 @@ jobs:
           done
 
           docker logs petclinic-was
+          exit 1
+
+      # 기존 단계는 DB를 띄워도 WAS가 기본 H2를 사용했다. 이제 임시 PostgreSQL로 검사한다.
+      # PROD DB를 끄지 않고 정상 조회 → DB 단절 → 복구 때의 응답을 확인한다.
+      - name: Check external database health contract
+        shell: bash
+        run: |
+          set -euo pipefail
+          endpoint=http://127.0.0.1:9966/petclinic/api/health/database
+          curl --fail --silent --show-error --max-time 5 "$endpoint" | grep -qx PETCLINIC_DB_OK
+          docker stop petclinic-postgres
+          status=$(curl --silent --show-error --max-time 10 -o /tmp/db-health-body -w '%{http_code}' "$endpoint")
+          test "$status" = 503
+          grep -qx PETCLINIC_DB_UNAVAILABLE /tmp/db-health-body
+          docker start petclinic-postgres
+          for i in {1..30}; do
+            if curl --fail --silent --max-time 5 "$endpoint" | grep -qx PETCLINIC_DB_OK; then
+              exit 0
+            fi
+            sleep 2
+          done
           exit 1
 
 
