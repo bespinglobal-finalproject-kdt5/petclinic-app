@@ -1,6 +1,14 @@
 package org.springframework.samples.petclinic.rest.controller;
 
 import java.util.UUID;
+import java.sql.SQLTransientConnectionException;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import javax.sql.DataSource;
+import org.springframework.http.HttpStatus;
+import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.Mockito.*;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -53,4 +61,36 @@ class DatabaseHealthControllerTests {
             .andExpect(header().string("Cache-Control", "no-store"))
             .andExpect(content().string("PETCLINIC_DB_UNAVAILABLE"));
     }
+    @Test
+    void concurrentProbesDoNotConsumeMoreClinicalConnectionsAndRecover() throws Exception {
+        var source = mock(DataSource.class);
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        when(source.getConnection()).thenAnswer(invocation -> {
+            entered.countDown();
+            if (!release.await(5, TimeUnit.SECONDS)) {
+                throw new AssertionError("검사 종료 대기 시간 초과");
+            }
+            throw new SQLTransientConnectionException("private-db-address-and-password");
+        });
+        var controller = new DatabaseHealthController(source);
+        var worker = Executors.newSingleThreadExecutor();
+        try {
+            var first = worker.submit(controller::database);
+            assertTrue(entered.await(5, TimeUnit.SECONDS));
+            // 첫 요청이 연결을 기다리는 중이어도 다음 요청은 추가 연결을 요청하지 않는다.
+            assertEquals(HttpStatus.SERVICE_UNAVAILABLE, controller.database().getStatusCode());
+            verify(source, times(1)).getConnection();
+            release.countDown();
+            assertEquals("PETCLINIC_DB_UNAVAILABLE", first.get(5, TimeUnit.SECONDS).getBody());
+            // 예외 이후에도 검사 허용권을 반납해 다음 검사가 다시 DB를 확인한다.
+            controller.database();
+            verify(source, times(2)).getConnection();
+        }
+        finally {
+            release.countDown();
+            worker.shutdownNow();
+        }
+    }
+
 }

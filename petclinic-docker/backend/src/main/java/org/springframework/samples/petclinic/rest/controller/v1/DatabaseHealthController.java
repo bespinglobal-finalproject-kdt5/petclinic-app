@@ -1,6 +1,7 @@
 package org.springframework.samples.petclinic.rest.controller.v1;
 
 import javax.sql.DataSource;
+import java.util.concurrent.Semaphore;
 
 import org.springframework.dao.DataAccessException;
 import org.springframework.http.CacheControl;
@@ -15,6 +16,8 @@ import org.springframework.web.bind.annotation.RestController;
 public class DatabaseHealthController {
 
     private final JdbcTemplate jdbc;
+    // DB가 느릴 때 외부 검사 요청이 진료용 연결 풀을 여러 개씩 기다리지 않도록 제한한다.
+    private final Semaphore probePermit = new Semaphore(1);
 
     public DatabaseHealthController(DataSource dataSource) {
         // 진료 API와 같은 접속 정보와 연결 풀로 검사해야 별도 DB만 정상인 상황을 피할 수 있다.
@@ -25,6 +28,9 @@ public class DatabaseHealthController {
 
     @GetMapping(value = "/api/health/database", produces = MediaType.TEXT_PLAIN_VALUE)
     public ResponseEntity<String> database() {
+        if (!probePermit.tryAcquire()) {
+            return unavailable();
+        }
         try {
             // SELECT 1만으로는 보호자 테이블 접근 권한을 확인할 수 없다.
             // 실제 테이블을 최대 한 행만 읽되 개인정보를 가져오지 않고, 빈 DB도 정상으로 본다.
@@ -34,8 +40,15 @@ public class DatabaseHealthController {
         }
         catch (DataAccessException ex) {
             // 공개 경로이므로 예외에 들어 있는 DB 주소·SQL·인증 정보는 응답에 포함하지 않는다.
-            return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
-                .cacheControl(CacheControl.noStore()).body("PETCLINIC_DB_UNAVAILABLE");
+            return unavailable();
         }
+        finally {
+            probePermit.release();
+        }
+    }
+
+    private ResponseEntity<String> unavailable() {
+        return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
+            .cacheControl(CacheControl.noStore()).body("PETCLINIC_DB_UNAVAILABLE");
     }
 }
