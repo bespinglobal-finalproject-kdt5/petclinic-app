@@ -25,6 +25,9 @@
         <jackson-databind-nullable.version>0.2.13</jackson-databind-nullable.version>
         <mapstruct.version>1.6.3</mapstruct.version>
         <jaxb-api.version>2.3.1</jaxb-api.version>
+        <!-- Proxy IAM 인증 의존성의 버전을 고정하고 RDS·STS SDK 버전을 일치시킨다. -->
+        <aws.jdbc.wrapper.version>4.4.0</aws.jdbc.wrapper.version>
+        <aws.sdk.version>2.51.1</aws.sdk.version>
 
         <!-- Maven plugins and supporting properties -->
         <maven.checkstyle-plugin.version>3.6.0</maven.checkstyle-plugin.version>
@@ -50,6 +53,18 @@
         <sonar.host.url>https://sonarcloud.io</sonar.host.url>
 
     </properties>
+
+    <dependencyManagement>
+        <dependencies>
+            <dependency>
+                <groupId>software.amazon.awssdk</groupId>
+                <artifactId>bom</artifactId>
+                <version>${aws.sdk.version}</version>
+                <type>pom</type>
+                <scope>import</scope>
+            </dependency>
+        </dependencies>
+    </dependencyManagement>
 
     <dependencies>
         <!-- Spring Boot Dependencies all inherit from the spring-boot-starter-parent -->
@@ -116,6 +131,21 @@
             <groupId>org.postgresql</groupId>
             <artifactId>postgresql</artifactId>
             <scope>runtime</scope>
+        </dependency>
+        <!-- 기존 PostgreSQL 드라이버를 감싸 IAM 토큰 인증 기능을 제공한다. -->
+        <dependency>
+            <groupId>software.amazon.jdbc</groupId>
+            <artifactId>aws-advanced-jdbc-wrapper</artifactId>
+            <version>${aws.jdbc.wrapper.version}</version>
+        </dependency>
+        <!-- IAM 토큰 서명과 EKS IRSA의 Web Identity 자격증명 획득에 사용한다. -->
+        <dependency>
+            <groupId>software.amazon.awssdk</groupId>
+            <artifactId>rds</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>software.amazon.awssdk</groupId>
+            <artifactId>sts</artifactId>
         </dependency>
         <dependency>
             <groupId>org.springframework.data</groupId>
