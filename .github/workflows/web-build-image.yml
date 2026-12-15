@@ -8,11 +8,11 @@ on:
     paths:
       - 'petclinic-docker/frontend/**'
       - '.github/workflows/web-build-image.yml'
+
   push:
     branches: [main]
     paths:
       - 'petclinic-docker/frontend/**'
-      - '.github/workflows/web-build-image.yml'
 
   workflow_dispatch:
     inputs:
@@ -51,7 +51,7 @@ jobs:
   # Web 이미지를 빌드하고 검사
   # PR과 main push에서 모두 실행
   build_web:
-    name: Build and test Web image
+    name: Web 이미지 빌드 및 검사
     runs-on: ubuntu-24.04
 
     # build_web job에서 확인한 Web 애플리케이션 commit SHA를 이후 publish_web job으로 전달
@@ -140,7 +140,7 @@ jobs:
   # GHCR 게시 job 실행 조건
   # push 이벤트, 대상 브랜치가 main, build_web이 성공했을 때
   publish_web:
-    name: Publish Web image to GHCR
+    name: GHCR에 빌드된 Web 이미지 올리기
     if: >-
       (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
       (github.event_name == 'workflow_dispatch' && inputs.publish == true)
