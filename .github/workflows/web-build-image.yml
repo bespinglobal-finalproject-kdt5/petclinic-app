@@ -8,11 +8,11 @@ on:
     paths:
       - 'petclinic-docker/frontend/**'
       - '.github/workflows/web-build-image.yml'
+
   push:
     branches: [main]
     paths:
       - 'petclinic-docker/frontend/**'
-      - '.github/workflows/web-build-image.yml'
 
   workflow_dispatch:
     inputs:

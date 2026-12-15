@@ -9,11 +9,11 @@ on:
     paths:
       - 'petclinic-docker/backend/**'
       - '.github/workflows/was-build-image.yml'
+
   push:
     branches: [main]
     paths:
       - 'petclinic-docker/backend/**'
-      - '.github/workflows/was-build-image.yml'
 
   # 수동 설정 => 체크박스로 선택
   workflow_dispatch:
