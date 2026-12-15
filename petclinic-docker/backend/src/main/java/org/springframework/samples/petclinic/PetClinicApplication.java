@@ -9,6 +9,6 @@ public class PetClinicApplication extends SpringBootServletInitializer {
 
 	public static void main(String[] args) {
 		SpringApplication.run(PetClinicApplication.class, args);
-		System.out.println("WAS GitOps deployment test: 001");
+		System.out.println("was ci/cd 테스트");
 	}
 }
