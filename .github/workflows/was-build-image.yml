@@ -99,7 +99,7 @@ jobs:
 
           # Docker 이미지 빌드 시간을 줄이기 위한 캐시 설정
           cache-from: type=gha,scope=was
-          cache-to: type=gha,mode=max,scope=was
+          cache-to: type=gha,mode=max,scope=was,ignore-error=true
 
       # 테스트 DB와 WAS가 통신할 Docker 네트워크
       - name: Create CI Docker network
