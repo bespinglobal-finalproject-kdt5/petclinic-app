@@ -1,4 +1,5 @@
-name: Deploy WAS to AWS EKS
+# 배포할 이미지 주소를 Git에 기록하는 역할
+name: Create WAS image update PR
 
 # 언제 실행하고 어떤 값을 받을지? Web CD와 같은 입력 구조를 사용한다.
 on:
@@ -24,50 +25,37 @@ on:
         default: v1 # Web CD와 동일한 최초 표시 값. 최신 버전이 아니며 실제 존재하는 태그를 선택한다.
         type: string
 
-# GitHub 토큰 권한. 실제 AWS·Kubernetes 접근 권한은 이후 Role·EKS 설정에서 별도로 허용한다.
-permissions:
-  # Runner가 AWS 인증용 GitHub OIDC 토큰을 요청할 수 있도록 허용한다.
-  id-token: write
-  # 다른 Kubernetes 저장소의 checkout은 아래 전용 토큰으로 인증한다.
-  # 이 permissions는 GITHUB_TOKEN용이며 전용 토큰의 권한을 늘려주지 않는다.
-  # 현재 GHCR 이미지를 Runner에서 pull하지 않으므로 packages: read는 부여하지 않는다.
-  # EKS의 private GHCR 이미지 인증은 클러스터의 imagePullSecrets로 별도 준비한다.
+# 저장소 읽기·쓰기와 PR 생성은 전용 토큰을 사용한다. AWS OIDC 인증은 하지 않는다.
+permissions: {}
 
-
-# 같은 운영 WAS Deployment에 두 배포가 동시에 이미지 변경을 요청하지 않도록 제한한다.
+# 이미지 변경 PR 생성 작업을 동시에 실행하지 않는다.
 concurrency:
   group: petclinic-was-eks-prod
-  cancel-in-progress: false # 새 배포가 들어와도 진행 중인 Pod 교체를 중간에 취소하지 않는다.
+  cancel-in-progress: false # 진행 중인 커밋·push·PR 생성을 새 실행 때문에 취소하지 않는다.
   # 모든 대기 실행의 보존이나 실행 순서까지 보장하는 설정은 아니다.
 
 
-# 공통 배포 설정. SSM 전환 없이 기존 Terraform·Kubernetes 코드의 이름을 기준으로 작성한다.
+# 이미지 변경 PR 생성에 실제 사용하는 설정만 둔다.
 env:
   IMAGE_NAME: ghcr.io/bespinglobal-finalproject-kdt5/petclinic-was
-  AWS_REGION: ap-northeast-2
-  # Terraform cluster_name 기본값이다. 실제 운영 클러스터 이름이 같은지 접속 준비 단계에서 확인한다.
-  EKS_CLUSTER_NAME: petclinic-prod-eks
-  K8S_NAMESPACE: petclinic # 기존 WAS Deployment의 namespace
-  WAS_DEPLOYMENT: was # 변경할 Deployment 이름
   WAS_CONTAINER: was # Deployment 안에서 이미지를 변경할 컨테이너 이름
 
 
-# 이미지 변경 PR까지 생성한다. 자동 병합·SSM 호출·실제 EKS 배포는 아직 없다.
+# 이 파일은 이미지 변경 PR 생성까지만 담당한다.
+# PR 승인·병합 후 실제 EKS 반영은 Argo CD가 담당한다.
 jobs:
   deploy_was:
-    name: Create WAS image update PR (EKS deployment not implemented)
+    name: Create WAS image update PR
     # GitHub에서 이 Environment에 Required reviewers를 설정해야 승인 대기가 생긴다.
     # 승인 규칙을 통과한 뒤 아래 steps가 실행된다.
     environment: eks-deploy
-
     # Web CD처럼 main의 push 또는 수동 실행만 허용하고 PR에서는 실행하지 않는다.
     # workflow_call은 호출한 CI의 이벤트 문맥을 사용한다.
     if: >-
       github.ref == 'refs/heads/main' &&
       (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
 
-    # SSM 요청을 보낼 GitHub 제공 Runner다. 관리 EC2에 Runner를 설치하지 않는다.
-    # 이후 SSM이 관리 EC2에서 EKS 명령을 실행한다. Runner가 EKS에 직접 접속하지 않는다.
+    # GitHub 제공 Runner에서 Kubernetes YAML 수정·커밋·PR 생성을 실행한다.
     runs-on: ubuntu-24.04
 
     steps:
@@ -82,11 +70,9 @@ jobs:
             # CI가 게시한 주소를 그대로 사용한다. 최신 버전을 다시 조회하지 않는다.
             published_image="$INPUT_PUBLISHED_IMAGE"
           elif [[ "$INPUT_IMAGE_TAG" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$ ]]; then
-
             # 예: ghcr.io/조직/petclinic-was + : + v7 → 전체 이미지 주소
             published_image="${IMAGE_NAME}:${INPUT_IMAGE_TAG}"
           else
-          
             # 태그 형식만 확인한다. GHCR에 이미지가 실제 존재하는지는 아직 조회하지 않는다.
             echo 'A published image or valid image tag is required.' >&2
             exit 1
@@ -108,6 +94,69 @@ jobs:
           # 토큰을 Git 설정에 남기지 않는다. 이후 push·PR 단계에서 별도로 인증해야 한다.
           persist-credentials: false
 
+      - name: Select standby WAS
+        working-directory: kubernetes-repo
+        run: |
+          python3 -m venv "$RUNNER_TEMP/was-route"
+          "$RUNNER_TEMP/was-route/bin/python" -m pip install PyYAML==6.0.2
+          "$RUNNER_TEMP/was-route/bin/python" - <<'PY'
+          from pathlib import Path
+          import os
+          import yaml
+
+          def select(docs):
+              routes = [d for d in docs if d and d.get("kind") == "HTTPRoute"
+                        and d["metadata"]["name"] == "petclinic-internal"
+                        and d["metadata"]["namespace"] == "petclinic"]
+              if len(routes) != 1:
+                  raise SystemExit("HTTPRoute가 정확히 하나여야 합니다")
+              rules = [r for r in routes[0]["spec"]["rules"]
+                       if any(m.get("path", {}).get("value") == "/petclinic/api"
+                              for m in r.get("matches", []))]
+              if len(rules) != 1:
+                  raise SystemExit("API 규칙 확인 실패")
+              refs = rules[0]["backendRefs"]
+              if len(refs) != 2 or any(r["port"] != 9966 or
+                      r.get("kind", "Service") != "Service" or
+                      r.get("namespace", "petclinic") != "petclinic" for r in refs):
+                  raise SystemExit("Service 또는 포트 확인 실패")
+              weights = {r["name"]: r.get("weight") for r in refs}
+              if weights == {"was-blue": 100, "was-green": 0}:
+                  return "blue", "green"
+              if weights == {"was-blue": 0, "was-green": 100}:
+                  return "green", "blue"
+              raise SystemExit("100/0 또는 0/100만 허용합니다")
+
+          if __name__ == "__main__":
+
+              # 현재 운영 중인 WAS 색상과 배포 대상 색상을 결정한다.
+              route = Path("networking/internal/gateway.yaml")
+
+              # HTTPRoute를 찾아 현재 운영 중인 WAS 색상과 배포 대상 색상을 결정한다.
+              active, target = select(yaml.safe_load_all(route.read_text()))
+              path = Path(f"apps/was/deployment-{target}.yaml")
+
+              # 현재 배포 대상 Deployment가 맞는지 확인한다. 이름이 다르면 잘못된 YAML을 수정할 수 있다.
+              dep = yaml.safe_load(path.read_text())
+              if dep["kind"] != "Deployment" or dep["metadata"]["name"] != f"was-{target}":
+                  raise SystemExit("배포 대상 불일치")
+              values = f"ACTIVE_COLOR={active}\nTARGET_COLOR={target}\nWAS_MANIFEST={path}"
+              print(values)
+
+              # GitHub Actions 환경 변수로 전달한다. Runner의 작업 폴더에만 적용되며, 원격 저장소나 EKS에는 아직 반영하지 않는다.
+              # ACTIVE_COLOR=blue
+              # TARGET_COLOR=green
+              # WAS_MANIFEST=apps/was/deployment-green.yaml
+
+              if os.getenv("GITHUB_ENV"):
+                  with open(os.environ["GITHUB_ENV"], "a") as f:
+                      print(values, file=f)
+          PY
+
+
+
+
+
       # Runner의 작업 사본만 수정한다. GitHub 원격 저장소나 EKS에는 아직 반영하지 않는다.
       - name: Update WAS Deployment image
         env:
@@ -118,7 +167,8 @@ jobs:
           import re
           from pathlib import Path
 
-          manifest = Path("kubernetes-repo/apps/was/deployment.yaml")
+          manifest = Path("kubernetes-repo") / os.environ["WAS_MANIFEST"] # 기존 이미지 수정 단계에 환경변수를 추가
+
           published_image = os.environ["PUBLISHED_IMAGE"]
           container = re.escape(os.environ["WAS_CONTAINER"])
 
@@ -145,22 +195,21 @@ jobs:
           if updated != text:
               manifest.write_text(updated, encoding="utf-8")
           print(f"WAS image: {old_image} -> {published_image}")
-          print("Runner working copy only; no commit, PR, or EKS deployment performed.")
           PY
 
-      # 변경한 YAML만 별도 브랜치에 커밋하고 main 대상 PR을 생성한다. 자동 병합하지 않는다.
+      # 변경한 YAML만 별도 브랜치에 커밋하고 main 대상 PR을 생성한다. merge는 셀프!
       - name: Commit WAS image update and create PR
-        id: manifest_pr
         working-directory: kubernetes-repo
         env:
           GH_TOKEN: ${{ secrets.KUBERNETES_REPO_TOKEN }} # Git push·PR 생성 인증
           PUBLISHED_IMAGE: ${{ steps.image.outputs.ref }}
           GH_PROMPT_DISABLED: '1' # Runner에서 대화형 입력을 기다리지 않는다.
         run: |
+
           # main과 같은 이미지라 변경이 없으면 빈 커밋·PR을 만들지 않는다.
-          if git diff --quiet -- apps/was/deployment.yaml; then
+          if git diff --quiet -- "$WAS_MANIFEST"; then # 변경 사항이 있으므로 다음 단계 진행 / 변경 사항이 없으면 종료
+
             echo 'No WAS image change; skip commit and PR creation.'
-            echo 'created=false' >> "$GITHUB_OUTPUT"
             echo 'WAS image already matches Kubernetes main; no PR created. No EKS deployment performed.' >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
@@ -170,8 +219,11 @@ jobs:
           git switch -c "$branch"
           git config --local user.name 'github-actions[bot]'
           git config --local user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git add -- apps/was/deployment.yaml
-          git commit -m "chore(was): update image to ${PUBLISHED_IMAGE##*:}"
+
+          git add -- "$WAS_MANIFEST" # 현재 blue가 운영 중이면 git add -- apps/was/deployment-green.yam 처럼 동작
+
+          # 전체 이미지 주소에서 마지막 ':' 뒤의 태그만 표시한다. 예: v7
+          git commit -m "WAS 배포 이미지 버전 변경: ${PUBLISHED_IMAGE##*:}"
           manifest_commit=$(git rev-parse HEAD)
 
           # checkout은 인증을 보존하지 않았으므로 이 push에서만 GH_TOKEN으로 인증한다.
@@ -180,21 +232,27 @@ jobs:
             push origin "$branch"
 
           # PR 본문에 정확한 이미지·변경 커밋·원본 Actions 실행을 기록한다.
-          printf -v pr_body 'Image: %s\nManifest commit: %s\nActions run: %s/%s/actions/runs/%s\n\nOnly the WAS image value is changed. This PR does not deploy to EKS or merge automatically.' \
-            "$PUBLISHED_IMAGE" "$manifest_commit" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID"
+          printf -v pr_body \
+            '## WAS Blue/Green 배포\n\n| 항목 | 내용 |\n|---|---|\n| 현재 운영 환경 | %s |\n| 신규 배포 환경 | %s |\n| 이미지 | %s |\n| 변경 파일 | %s |\n| 트래픽 변경 | 없음 |\n| Manifest commit | %s |\n\nActions run: %s/%s/actions/runs/%s\n\n신규 환경 검증 후 별도 트래픽 전환이 필요합니다.' \
+            "$ACTIVE_COLOR" \
+            "$TARGET_COLOR" \
+            "$PUBLISHED_IMAGE" \
+            "$WAS_MANIFEST" \
+            "$manifest_commit" \
+            "$GITHUB_SERVER_URL" \
+            "$GITHUB_REPOSITORY" \
+            "$GITHUB_RUN_ID"
+
+          # Kubernetes 저장소에 PR 생성
           pr_url=$(gh pr create \
             --repo bespinglobal-finalproject-kdt5/kubernetes \
             --base main \
             --head "$branch" \
-            --title "chore(was): deploy ${PUBLISHED_IMAGE##*:}" \
+            --title "chore(was): ${TARGET_COLOR} 환경에 ${PUBLISHED_IMAGE##*:} 배포" \
             --body "$pr_body")
 
-          # 같은 job의 후속 단계와 사람이 확인할 Summary에 결과를 남긴다.
+          # 사람이 확인할 Summary에 결과를 남긴다.
           # 이 커밋은 PR 브랜치의 커밋이며 병합 후 main의 커밋과는 다를 수 있다.
-          echo 'created=true' >> "$GITHUB_OUTPUT"
-          echo "branch=$branch" >> "$GITHUB_OUTPUT"
-          echo "commit=$manifest_commit" >> "$GITHUB_OUTPUT"
-          echo "pr_url=$pr_url" >> "$GITHUB_OUTPUT"
           {
             echo '## WAS image update PR'
             echo "- Image: $PUBLISHED_IMAGE"

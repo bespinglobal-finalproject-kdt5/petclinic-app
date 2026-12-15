@@ -1,3 +1,4 @@
+# 이미지를 만드는 역할
 # GitHub Actions 화면에 표시
 name: Build WAS image
 
@@ -44,13 +45,14 @@ env:
   IMAGE_NAME: ghcr.io/bespinglobal-finalproject-kdt5/petclinic-was # 최종 was 이미지 이름
   APP_REPOSITORY: ${{ github.repository }} # 이 workflow가 실행되는 앱 저장소
   APP_PATH: petclinic-docker/backend # 도커파일과 was 소스가 있는 경로
+  WAS_MANIFEST: ${{ steps.target.outputs.manifest }} # 환경변수 추가
 
 
 jobs:
   # WAS 이미지를 빌드하고 검사
   # PR과 main push에서 모두 실행
   build_was:
-    name: Build and test WAS image
+    name: WAS 이미지 빌드 및 검사
     runs-on: ubuntu-24.04
 
     # build_was job에서 확인한 WAS 애플리케이션 commit SHA를 이후 publish_was job으로 전달
@@ -237,7 +239,7 @@ jobs:
           push: true # 이미지 GHCR에 게시
           tags: |
             ${{ env.IMAGE_NAME }}:${{ steps.version.outputs.tag }}
-          cache-from: type=gha,scope=was
+          cache-from: type=gha,scope=wasㅇ
           cache-to: type=gha,mode=max,scope=was
           provenance: mode=max
           sbom: true
@@ -312,9 +314,6 @@ jobs:
       needs.publish_was.result == 'success' &&
       needs.publish_was.outputs.published_image != ''
 
-    # 재사용 CD가 선언한 OIDC 토큰 권한을 호출자도 허용한다. 아직 AWS 인증 단계는 없다.
-    permissions:
-      id-token: write
 
     # Runner와 eks-deploy 승인은 호출받는 CD 파일에 정의되어 있다.
     uses: ./.github/workflows/was-deploy-aws-eks.yml
