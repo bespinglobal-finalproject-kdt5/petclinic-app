@@ -1,3 +1,4 @@
+# 이미지를 만드는 역할
 # GitHub Actions 화면에 표시
 name: Build WAS image
 
@@ -8,11 +9,11 @@ on:
     paths:
       - 'petclinic-docker/backend/**'
       - '.github/workflows/was-build-image.yml'
+
   push:
     branches: [main]
     paths:
       - 'petclinic-docker/backend/**'
-      - '.github/workflows/was-build-image.yml'
 
   # 수동 설정 => 체크박스로 선택
   workflow_dispatch:
@@ -50,7 +51,7 @@ jobs:
   # WAS 이미지를 빌드하고 검사
   # PR과 main push에서 모두 실행
   build_was:
-    name: Build and test WAS image
+    name: WAS 이미지 빌드 및 검사
     runs-on: ubuntu-24.04
 
     # build_was job에서 확인한 WAS 애플리케이션 commit SHA를 이후 publish_was job으로 전달
@@ -98,7 +99,7 @@ jobs:
 
           # Docker 이미지 빌드 시간을 줄이기 위한 캐시 설정
           cache-from: type=gha,scope=was
-          cache-to: type=gha,mode=max,scope=was
+          cache-to: type=gha,mode=max,scope=was,ignore-error=true
 
       # 테스트 DB와 WAS가 통신할 Docker 네트워크
       - name: Create CI Docker network
@@ -312,9 +313,6 @@ jobs:
       needs.publish_was.result == 'success' &&
       needs.publish_was.outputs.published_image != ''
 
-    # 재사용 CD가 선언한 OIDC 토큰 권한을 호출자도 허용한다. 아직 AWS 인증 단계는 없다.
-    permissions:
-      id-token: write
 
     # Runner와 eks-deploy 승인은 호출받는 CD 파일에 정의되어 있다.
     uses: ./.github/workflows/was-deploy-aws-eks.yml
