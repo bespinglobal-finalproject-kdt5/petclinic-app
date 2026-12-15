@@ -45,7 +45,6 @@ env:
   IMAGE_NAME: ghcr.io/bespinglobal-finalproject-kdt5/petclinic-was # 최종 was 이미지 이름
   APP_REPOSITORY: ${{ github.repository }} # 이 workflow가 실행되는 앱 저장소
   APP_PATH: petclinic-docker/backend # 도커파일과 was 소스가 있는 경로
-  WAS_MANIFEST: ${{ steps.target.outputs.manifest }} # 환경변수 추가
 
 
 jobs:
@@ -239,7 +238,7 @@ jobs:
           push: true # 이미지 GHCR에 게시
           tags: |
             ${{ env.IMAGE_NAME }}:${{ steps.version.outputs.tag }}
-          cache-from: type=gha,scope=wasㅇ
+          cache-from: type=gha,scope=was
           cache-to: type=gha,mode=max,scope=was
           provenance: mode=max
           sbom: true
